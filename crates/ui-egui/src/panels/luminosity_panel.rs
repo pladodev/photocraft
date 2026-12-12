@@ -212,11 +212,11 @@ fn create(app: &mut PhotocraftApp, kind: &str, degree: u32, st: &mut PanelState)
     // An adjustment layer is made first so the mask lands on it; if the mask is refused the empty
     // layer is taken back, so a failed click leaves the document as it was.
     let adjustment = st.adjustment.filter(|_| st.output == Output::LayerMask);
-    if let Some(id) = adjustment {
-        if let Err(e) = app.run(&format!("layer.newAdjustmentLayer.{id}"), json!({})) {
-            st.error = Some(e.to_string());
-            return;
-        }
+    if let Some(id) = adjustment
+        && let Err(e) = app.run(&format!("layer.newAdjustmentLayer.{id}"), json!({}))
+    {
+        st.error = Some(e.to_string());
+        return;
     }
     st.error = app.run("mask.luminosity", mask_params(kind, degree, st)).err();
     if st.error.is_some() && adjustment.is_some() {
@@ -260,16 +260,12 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
     }
     if st.output == Output::LayerMask {
+        ui.label(RichText::new(tl!("New layer")).color(t.text_faint));
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tl!("New layer")).color(t.text_faint));
-            egui::ComboBox::from_id_salt("luminosity-adjustment")
-                .selected_text(st.adjustment.and_then(|id| ADJUSTMENTS.iter().find(|(_, k)| *k == id)).map_or_else(|| tl!("None"), |(label, _)| tl!(*label)))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut st.adjustment, None, tl!("None"));
-                    for (label, id) in ADJUSTMENTS {
-                        ui.selectable_value(&mut st.adjustment, Some(id), tl!(label));
-                    }
-                });
+            ui.selectable_value(&mut st.adjustment, None, tl!("None"));
+            for (label, id) in ADJUSTMENTS {
+                ui.selectable_value(&mut st.adjustment, Some(id), tl!(label));
+            }
         });
     }
     ui.label(RichText::new(tl!("Source")).color(t.text_faint));

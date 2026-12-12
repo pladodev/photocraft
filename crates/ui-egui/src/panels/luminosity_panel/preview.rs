@@ -28,7 +28,7 @@ struct Cache {
 }
 
 fn cache_id() -> egui::Id {
-    egui::Id::new("luminosity-preview-cache")
+    egui::Id::unique("luminosity-preview-cache")
 }
 
 pub(super) fn proxy_for(app: &PhotocraftApp) -> Option<Arc<Proxy>> {
@@ -38,7 +38,7 @@ pub(super) fn proxy_for(app: &PhotocraftApp) -> Option<Arc<Proxy>> {
     if bounds.is_empty() {
         return None;
     }
-    let factor = (bounds.width().max(bounds.height()) as u32).div_ceil(SIDE).max(1);
+    let factor = bounds.width().max(bounds.height()).div_ceil(SIDE).max(1);
     let reduced = photocraft_compose::render_reduced_by(&state.doc, bounds, factor);
     let size = [reduced.rect.width() as usize, reduced.rect.height() as usize];
     (size[0] > 0 && size[1] > 0).then(|| Arc::new(Proxy { key, size, px: reduced.into_px() }))
