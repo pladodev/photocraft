@@ -237,3 +237,93 @@ fn tone_tone_degree_and_name_are_checked_for_every_kind() {
     assert!(s.execute(CMD, json!({"kind": "reds", "tone": "none", "toneDegree": 3, "output": "channel"})).is_ok());
     assert!(s.execute(CMD, json!({"kind": "reds", "tone": "lights", "toneDegree": 3, "output": "channel"})).is_ok());
 }
+
+#[test]
+fn a_single_channel_can_be_the_source() {
+    let mask_for = |source: Option<&str>, x: i32| {
+        let mut s = session_depth(8);
+        let mut p = json!({"kind": "lights", "degree": 1, "output": "layerMask"});
+        if let Some(source) = source {
+            p["source"] = json!(source);
+        }
+        s.execute(CMD, p).unwrap();
+        mask_at(&s, x)
+    };
+    // Pure red: luminosity 0.299, but the whole of the red channel and none of the green or blue.
+    assert!(near(mask_for(None, 25), 0.299, 0.02));
+    assert!(near(mask_for(Some("luminosity"), 25), 0.299, 0.02));
+    assert!(near(mask_for(Some("red"), 25), 1.0, 0.01));
+    assert!(near(mask_for(Some("green"), 25), 0.0, 0.01));
+    assert!(near(mask_for(Some("blue"), 25), 0.0, 0.01));
+    // Gray follows every channel alike.
+    assert!(near(mask_for(Some("blue"), 15), 0.502, 0.02));
+}
+
+#[test]
+fn a_source_is_checked_and_belongs_to_tonal_masks() {
+    let mut s = session_depth(8);
+    assert!(s.execute(CMD, json!({"kind": "lights", "source": "cyan"})).is_err());
+    assert!(s.execute(CMD, json!({"kind": "lights", "source": 3})).is_err());
+    assert!(s.execute(CMD, json!({"kind": "reds", "source": "red"})).is_err());
+}
+
+const REFINE_CMD: &str = "mask.refine";
+
+#[test]
+fn refine_invert_contrast_and_feather_on_a_layer_mask() {
+    for depth in [8, 16, 32] {
+        let mut s = session_depth(depth);
+        s.execute(CMD, json!({"kind": "lights", "degree": 1, "output": "layerMask"})).unwrap();
+        let before = [mask_at(&s, 5), mask_at(&s, 15), mask_at(&s, 35)];
+        s.execute(REFINE_CMD, json!({"operation": "invert"})).unwrap();
+        for (i, x) in [5, 15, 35].into_iter().enumerate() {
+            assert!(near(mask_at(&s, x), 1.0 - before[i], 0.02), "depth {depth} x {x}");
+        }
+        s.execute(REFINE_CMD, json!({"operation": "invert"})).unwrap();
+        // Contrast: below the middle goes down, above goes up, the ends stay.
+        s.execute(REFINE_CMD, json!({"operation": "contrast", "amount": 1.0})).unwrap();
+        assert!(mask_at(&s, 5) < before[0] - 0.05, "depth {depth}: {}", mask_at(&s, 5));
+        assert!(near(mask_at(&s, 35), 1.0, 0.01));
+    }
+}
+
+#[test]
+fn refine_feather_softens_an_edge() {
+    let mut s = session_depth(8);
+    // Pure red under a red-channel mask: x 20..30 is 1.0 and its neighbours 0.
+    s.execute(CMD, json!({"kind": "lights", "degree": 6, "output": "layerMask", "source": "red"})).unwrap();
+    let (left, inside) = (mask_at(&s, 19), mask_at(&s, 20));
+    s.execute(REFINE_CMD, json!({"operation": "feather", "amount": 3})).unwrap();
+    assert!(mask_at(&s, 19) > left + 0.05, "{} vs {left}", mask_at(&s, 19));
+    assert!(mask_at(&s, 20) < inside - 0.05, "{} vs {inside}", mask_at(&s, 20));
+}
+
+#[test]
+fn refine_works_on_a_selection_and_a_channel_in_one_history_step_each() {
+    let mut s = session_depth(8);
+    s.execute(CMD, json!({"kind": "lights", "degree": 1, "output": "selection"})).unwrap();
+    let before = sel::mask_from_surface(doc(&s).selection.as_ref(), doc(&s).bounds());
+    s.execute(REFINE_CMD, json!({"target": "selection", "operation": "invert"})).unwrap();
+    let after = sel::mask_from_surface(doc(&s).selection.as_ref(), doc(&s).bounds());
+    assert!(near(before[5 + 5 * 40], 1.0 - after[5 + 5 * 40], 0.02));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(sel::mask_from_surface(doc(&s).selection.as_ref(), doc(&s).bounds()), before);
+
+    s.execute(CMD, json!({"kind": "darks", "degree": 1, "output": "channel"})).unwrap();
+    let c = doc(&s).channels.len() - 1;
+    let was = channel_at(&s, c, 5);
+    s.execute(REFINE_CMD, json!({"target": "channel", "operation": "invert"})).unwrap();
+    assert!(near(channel_at(&s, c, 5), 1.0 - was, 0.02));
+}
+
+#[test]
+fn refine_refuses_what_it_cannot_do() {
+    let mut s = session_depth(8);
+    assert!(s.execute(REFINE_CMD, json!({"operation": "invert"})).is_err(), "no mask yet");
+    assert!(s.execute(REFINE_CMD, json!({"target": "selection", "operation": "invert"})).is_err(), "no selection");
+    s.execute(CMD, json!({"kind": "lights", "output": "layerMask"})).unwrap();
+    assert!(s.execute(REFINE_CMD, json!({"operation": "sharpen"})).is_err());
+    assert!(s.execute(REFINE_CMD, json!({"operation": "contrast", "amount": 2})).is_err());
+    assert!(s.execute(REFINE_CMD, json!({"operation": "feather", "amount": -1})).is_err());
+    assert!(s.execute(REFINE_CMD, json!({"target": "paper", "operation": "invert"})).is_err());
+}

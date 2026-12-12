@@ -118,6 +118,17 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some((t, tone_degree))
     };
+    let source = str_param(p, "source", "luminosity")?;
+    let channel = match source {
+        "luminosity" => None,
+        "red" => Some(0),
+        "green" => Some(1),
+        "blue" => Some(2),
+        _ => return Err(bad(format!("unknown source `{source}` (luminosity, red, green, blue)"))),
+    };
+    if channel.is_some() && !matches!(kind, Kind::Tone(_)) {
+        return Err(bad("source: only a tonal mask can follow a single channel"));
+    }
     let output = str_param(p, "output", "layerMask")?;
     if !matches!(output, "layerMask" | "channel" | "selection") {
         return Err(bad(format!("unknown output `{output}` (layerMask, channel, selection)")));
@@ -139,9 +150,16 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("sampleAllLayers is false but the active layer has no pixels to sample"));
         }
     }
-    let (area, px) = crate::selection_cmds::sample_pixels(s, all_layers, None)?;
+    let (area, mut px) = crate::selection_cmds::sample_pixels(s, all_layers, None)?;
     if area.is_empty() || px.is_empty() {
         return Err(bad("the canvas is empty"));
+    }
+    // A single channel is read as a gray image of its own, so the luminance the masks start from is that channel.
+    if let Some(c) = channel {
+        for p in &mut px {
+            let v = p[c];
+            p[..3].fill(v);
+        }
     }
     let mask: Vec<f32> = match (kind, narrow) {
         (Kind::Tone(t), _) => luminosity::tone_mask(&px, t, degree),
@@ -202,17 +220,117 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+const REFINE: &str = "mask.refine";
+
+/// A number param in `lo..=hi`, `default` when absent or null; anything else is refused, never clamped.
+fn number(p: &Value, key: &str, default: f32, lo: f32, hi: f32) -> Result<f32> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && (lo..=hi).contains(n))
+            .ok_or_else(|| EngineError::BadParams { cmd: REFINE.into(), msg: format!("{key}: want a number {lo}..{hi} (got {v})") }),
+    }
+}
+
+/// `mask.refine`: touches up a mask in place, whichever of the three places it lives in. Invert flips
+/// it, contrast pushes its values toward 0 and 1 along an S-curve, feather blurs its edges.
+fn refine(s: &mut Session, p: &Value) -> Result<Value> {
+    let err = |msg: String| EngineError::BadParams { cmd: REFINE.into(), msg };
+    let target = str_param(p, "target", "layerMask").map_err(|_| err("target: want a string".into()))?;
+    if !matches!(target, "layerMask" | "selection" | "channel") {
+        return Err(err(format!("unknown target `{target}` (layerMask, selection, channel)")));
+    }
+    let operation = str_param(p, "operation", "").map_err(|_| err("operation: want a string".into()))?;
+    let amount = match operation {
+        "invert" => 0.0,
+        "contrast" => number(p, "amount", 0.5, 0.0, 1.0)?,
+        "feather" => number(p, "amount", 4.0, 0.0, 250.0)?,
+        _ => return Err(err(format!("unknown operation `{operation}` (invert, contrast, feather)"))),
+    };
+    let targets = if target == "layerMask" { crate::layer_multi_cmds::targets(s, p)? } else { Vec::new() };
+    let area = s.active().ok_or(EngineError::NoDocument)?.doc.bounds();
+    if area.is_empty() {
+        return Err(err("the canvas is empty".into()));
+    }
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    let change = |mut v: Vec<f32>| -> Vec<f32> {
+        match operation {
+            "invert" => v.iter_mut().for_each(|x| *x = 1.0 - *x),
+            "contrast" => v.iter_mut().for_each(|x| *x += amount * (*x * *x * (3.0 - 2.0 * *x) - *x)),
+            _ => v = photocraft_algo::matting::gaussian_blur(&v, w, h, amount),
+        }
+        v
+    };
+    let label = format!("Refine Mask: {operation}");
+    match target {
+        "layerMask" => {
+            let ids = targets.clone();
+            s.edit(&label, |doc, _| {
+                for id in &ids {
+                    crate::commands::check_all_unlocked(doc, *id)?;
+                    let layer = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
+                    let Some(mask) = layer.mask.as_mut() else { return Err(err("the layer has no mask".into())) };
+                    let v = change(sel::mask_from_surface(Some(&mask.surface), area));
+                    mask.surface.write_region(area, &v);
+                    mask.surface.prune();
+                }
+                Ok(())
+            })?;
+            Ok(json!({ "target": "layerMask", "operation": operation, "layers": targets.len() }))
+        }
+        "selection" => {
+            let selected = s.edit(&label, |doc, _| {
+                if doc.selection.is_none() {
+                    return Err(err("there is no selection".into()));
+                }
+                let v = change(sel::mask_from_surface(doc.selection.as_ref(), area));
+                doc.selection = sel::combine(None, &v, area, SelectionMode::parse("replace"));
+                Ok(doc.selection.is_some())
+            })?;
+            Ok(json!({ "target": "selection", "operation": operation, "selected": selected }))
+        }
+        _ => {
+            let index = s.edit(&label, |doc, _| {
+                let index = match p.get("channel").and_then(Value::as_u64) {
+                    Some(i) => i as usize,
+                    None => doc.channels.len().checked_sub(1).ok_or_else(|| err("the document has no channels".into()))?,
+                };
+                let channel = doc.channels.get_mut(index).ok_or_else(|| err(format!("no channel {index}")))?;
+                let v = change(sel::mask_from_surface(Some(&channel.surface), area));
+                channel.surface.write_region(area, &v);
+                channel.surface.prune();
+                Ok(index)
+            })?;
+            Ok(json!({ "target": "channel", "operation": operation, "channel": index }))
+        }
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
-    vec![CommandSpec {
-        id: CMD,
-        label: "Luminosity Mask…",
-        menu: &[],
-        shortcut: None,
-        params: r##"{"kind":"lights|darks|midtones|reds|yellows|greens|cyans|blues|magentas"="lights","degree":1..6=1,"tone":"lights|darks|midtones|none"="none" (colour kinds only),"toneDegree":1..6=1,"output":"layerMask|channel|selection"="layerMask" (layerMask replaces the layer's mask),"operation":"new|add|subtract|intersect"="new" (selection output),"name":str? (channel output),"layer":id|name?,"sampleAllLayers":bool=true}"##,
-        enabled: has_doc,
-        run,
-        journal: true,
-    }]
+    vec![
+        CommandSpec {
+            id: CMD,
+            label: "Luminosity Mask…",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"kind":"lights|darks|midtones|reds|yellows|greens|cyans|blues|magentas"="lights","degree":1..6=1,"tone":"lights|darks|midtones|none"="none" (colour kinds only),"toneDegree":1..6=1,"output":"layerMask|channel|selection"="layerMask" (layerMask replaces the layer's mask),"operation":"new|add|subtract|intersect"="new" (selection output),"name":str? (channel output),"layer":id|name?,"sampleAllLayers":bool=true,"source":"luminosity|red|green|blue"="luminosity" (tonal kinds)}"##,
+            enabled: has_doc,
+            run,
+            journal: true,
+        },
+        CommandSpec {
+            id: REFINE,
+            label: "Refine Mask…",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"target":"layerMask|selection|channel"="layerMask","operation":"invert|contrast|feather","amount":number? (contrast 0..1=0.5, feather radius in pixels 0..250=4),"channel":index? (channel target, default the last),"layer":id|name?}"##,
+            enabled: has_doc,
+            run: refine,
+            journal: true,
+        },
+    ]
 }
 
 #[cfg(test)]

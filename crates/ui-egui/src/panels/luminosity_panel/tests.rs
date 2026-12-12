@@ -92,3 +92,118 @@ fn the_panel_draws_with_and_without_a_document() {
     draw(&mut app, &ctx);
     draw(&mut app, &ctx);
 }
+
+#[test]
+fn a_selection_click_carries_the_operation_and_a_channel_source_only_when_chosen() {
+    let st = PanelState { output: Output::Selection, operation: Operation::Subtract, source: Source::Blue, ..PanelState::default() };
+    let p = mask_params("darks", 2, &st);
+    assert_eq!(p["operation"], "subtract");
+    assert_eq!(p["source"], "blue");
+    // A colour mask follows hue, not a channel, so it never carries a source.
+    assert!(mask_params("reds", 1, &st).get("source").is_none());
+    // Layer mask and channel outputs have no combining operation.
+    let st = PanelState { output: Output::Channel, ..PanelState::default() };
+    assert!(mask_params("lights", 1, &st).get("operation").is_none());
+}
+
+#[test]
+fn shift_adds_alt_subtracts_and_both_intersect() {
+    let none = egui::Modifiers::NONE;
+    assert_eq!(Operation::New.with_modifiers(none), Operation::New);
+    assert_eq!(Operation::Intersect.with_modifiers(none), Operation::Intersect);
+    assert_eq!(Operation::New.with_modifiers(egui::Modifiers::SHIFT), Operation::Add);
+    assert_eq!(Operation::New.with_modifiers(egui::Modifiers::ALT), Operation::Subtract);
+    assert_eq!(Operation::New.with_modifiers(egui::Modifiers::SHIFT | egui::Modifiers::ALT), Operation::Intersect);
+}
+
+#[test]
+fn every_source_and_operation_the_panel_offers_is_accepted_by_the_engine() {
+    let mut app = app_with_doc();
+    for source in Source::ALL {
+        for operation in Operation::ALL {
+            let mut st = PanelState { output: Output::Selection, operation, source, ..PanelState::default() };
+            create(&mut app, "lights", 2, &mut st);
+            assert_eq!(st.error, None, "{source:?} {operation:?}");
+        }
+    }
+}
+
+#[test]
+fn a_mask_can_be_made_on_a_new_adjustment_layer_of_each_kind() {
+    for (_, id) in ADJUSTMENTS {
+        let mut app = app_with_doc();
+        let before = app.session.active().unwrap().doc.layers.len();
+        let mut st = PanelState { adjustment: Some(id), ..PanelState::default() };
+        create(&mut app, "lights", 1, &mut st);
+        assert_eq!(st.error, None, "{id}");
+        let d = app.session.active().unwrap();
+        assert_eq!(d.doc.layers.len(), before + 1, "{id}");
+        let layer = d.doc.layer(d.active_layer.unwrap()).unwrap();
+        assert!(layer.mask.is_some(), "{id}: the mask is on the new layer");
+        assert!(layer.surface().is_none(), "{id}: and it is an adjustment layer, not a pixel layer");
+    }
+}
+
+#[test]
+fn a_refused_mask_takes_back_the_adjustment_layer() {
+    let mut app = app_with_doc();
+    let before = app.session.active().unwrap().doc.layers.len();
+    // Sampling only the active layer is refused for a layer without pixels, which the new adjustment layer is.
+    let mut st = PanelState { adjustment: Some("curves"), composite: false, ..PanelState::default() };
+    create(&mut app, "lights", 1, &mut st);
+    assert!(st.error.is_some());
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), before);
+}
+
+#[test]
+fn touch_ups_work_on_the_mask_the_output_points_at() {
+    let mut app = app_with_doc();
+    let mut st = PanelState::default();
+    create(&mut app, "lights", 1, &mut st);
+    let mask_sum = |app: &PhotocraftApp| {
+        let d = app.session.active().unwrap();
+        let m = d.doc.layer(d.active_layer.unwrap()).unwrap().mask.as_ref().unwrap();
+        (0..32).map(|x| m.surface.sample_channel(x, 8, 0)).sum::<f32>()
+    };
+    let before = mask_sum(&app);
+    refine(&mut app, "invert", 0.0, &mut st);
+    assert_eq!(st.error, None);
+    assert!((mask_sum(&app) - (32.0 - before)).abs() < 0.5);
+    refine(&mut app, "contrast", 0.8, &mut st);
+    refine(&mut app, "feather", 3.0, &mut st);
+    assert_eq!(st.error, None);
+
+    // No selection yet: the engine's refusal is kept for display.
+    st.output = Output::Selection;
+    refine(&mut app, "invert", 0.0, &mut st);
+    assert!(st.error.is_some());
+}
+
+#[test]
+fn the_hover_picture_shows_the_mask_on_a_reduced_copy_of_the_composite() {
+    use photocraft_algo::luminosity::Tone;
+    let mut app = app_with_doc();
+    let proxy = preview::proxy_for(&app).expect("a document");
+    assert!(proxy.size[0] > 0 && proxy.size[1] > 0 && proxy.size[0] * proxy.size[1] == proxy.px.len());
+    let at = |img: &egui::ColorImage, left: bool| {
+        let x = if left { 2 } else { img.size[0] - 3 };
+        img.pixels[(img.size[1] / 2) * img.size[0] + x].r()
+    };
+    // Left half mid gray, right half white.
+    let lights = preview::picture(&proxy, Tone::Lights, 1, Source::Luminosity);
+    assert!(at(&lights, true) < at(&lights, false));
+    let darks = preview::picture(&proxy, Tone::Darks, 1, Source::Luminosity);
+    assert!(at(&darks, true) > at(&darks, false));
+    // A gray image is the same through every channel.
+    for source in [Source::Red, Source::Green, Source::Blue] {
+        let img = preview::picture(&proxy, Tone::Lights, 2, source);
+        let plain = preview::picture(&proxy, Tone::Lights, 2, Source::Luminosity);
+        assert!(img.pixels.iter().zip(&plain.pixels).all(|(a, b)| a.r().abs_diff(b.r()) <= 1), "{source:?}");
+    }
+    // Another edit is another proxy: the cache is keyed on the revision.
+    app.run("select.all", json!({})).unwrap();
+    app.run("edit.fill", json!({"color": "#000000"})).unwrap();
+    let after = preview::proxy_for(&app).unwrap();
+    assert_ne!(after.key, proxy.key);
+    assert!(preview::picture(&after, Tone::Lights, 1, Source::Luminosity).pixels.iter().all(|p| p.r() == 0));
+}
